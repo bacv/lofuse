@@ -1,6 +1,6 @@
 [package]
 name = "lofuse"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 description = "Share a local directory with remote peers over Noise NNpsk0 + 9P, mounted in userspace"
 license = "MIT"
