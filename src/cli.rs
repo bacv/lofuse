@@ -33,6 +33,9 @@ Usage: lofuse [COMMAND] [ARGS]
   attach  a   [DIR]  follow what happens on a share or mount
   stop        [DIR] | --all  stop sharing a directory, or unmount one
 
+  --help  -h  print this
+  --version   print the version
+
 DIR is the current directory unless given. lofuse alone is lofuse list.
 Codes expire after 10 minutes unless --expire says otherwise (0 for never).
 ";
@@ -54,6 +57,7 @@ const SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_START_POLL: Duration = Duration::from_millis(20);
 const FAILURE_EXIT: u8 = 1;
 const USAGE_EXIT: u8 = 2;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, thiserror::Error)]
 enum CliError {
@@ -76,6 +80,7 @@ enum CliError {
 #[derive(Debug, PartialEq, Eq)]
 enum Request<'a> {
     Help,
+    Version,
     Server,
     Command {
         name: &'static str,
@@ -126,6 +131,7 @@ fn parse(words: &[OsString]) -> Result<Request<'_>, CliError> {
 
     match &*word {
         "-h" | "--help" | "help" => Ok(Request::Help),
+        "-V" | "--version" => Ok(Request::Version),
         SERVER_ARG => Ok(Request::Server),
         _ => command_name(&word)
             .map(|name| Request::Command { name, args })
@@ -295,6 +301,11 @@ pub fn main() -> ExitCode {
 
             ExitCode::SUCCESS
         }
+        Ok(Request::Version) => {
+            println!("lofuse {VERSION}");
+
+            ExitCode::SUCCESS
+        }
         Ok(Request::Server) => serve(),
         Ok(Request::Command { name, args }) => exit_with(run_command(name, args)),
         Err(err) => exit_with(Err(err)),
@@ -340,6 +351,8 @@ mod tests {
             Err(CliError::UnknownCommand(word)) if word == "bogus"
         ));
         assert_eq!(parse(&words(&["--help"])).unwrap(), Request::Help);
+        assert_eq!(parse(&words(&["--version"])).unwrap(), Request::Version);
+        assert_eq!(parse(&words(&["-V"])).unwrap(), Request::Version);
         assert_eq!(parse(&words(&[SERVER_ARG])).unwrap(), Request::Server);
     }
 

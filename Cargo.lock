@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "lofuse"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "fuser",
  "getrandom 0.4.4",
