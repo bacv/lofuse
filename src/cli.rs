@@ -357,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn the_manual_page_names_every_command() {
+        let page = include_str!("../man/lofuse.1");
+        for (name, short) in COMMANDS {
+            assert!(page.contains(&format!(".It Cm {name}")), "{name}");
+            if let Some(short) = short {
+                assert!(page.contains(&format!(".Cm {short} .")), "{short}");
+            }
+        }
+    }
+
+    #[test]
     fn the_answer_is_printed_until_the_exit_code() {
         let bytes = answer(&[
             (control::OUT, b"one"),
