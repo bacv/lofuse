@@ -40,12 +40,10 @@ pub struct Proxy {
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        let mut random = [0u8; 8];
+        let mut random = [0u8; 4];
         getrandom::fill(&mut random).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "lofuse-test-{label}-{:016x}",
-            u64::from_le_bytes(random)
-        ));
+        let path =
+            std::env::temp_dir().join(format!("lf-{label}-{:08x}", u32::from_le_bytes(random)));
         std::fs::create_dir_all(&path).unwrap();
 
         Self(path.canonicalize().unwrap())
