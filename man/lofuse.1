@@ -1,0 +1,149 @@
+.Dd December 14, 2026
+.Dt LOFUSE 1
+.Os
+.Sh NAME
+.Nm lofuse
+.Nd share a local directory with remote peers
+.Sh SYNOPSIS
+.Nm
+.Op Ar command
+.Op Ar arguments
+.Nm
+.Fl -help
+.Nm
+.Fl -version
+.Sh DESCRIPTION
+.Nm
+shares a directory with other machines over a connection that already
+exists, such as a WireGuard or SSH tunnel or a local network, and mounts
+directories that others share.
+It runs in userspace and needs no administrator rights.
+.Pp
+One server per user holds all shares and mounts of that user.
+.Cm share
+and
+.Cm connect
+start it in the background if it is not running, and it exits when no
+shares and no mounts are left.
+It does not survive a reboot.
+.Pp
+A peer joins with a code.
+A code works for one connection, and stops working if it is not used
+within 10 minutes.
+A peer that loses its connection comes back on its own.
+.Pp
+Without a command,
+.Nm
+does the same as
+.Nm
+.Cm list .
+.Sh COMMANDS
+The commands that take
+.Ar dir
+use the current directory without it.
+.Bl -tag -width Ds
+.It Cm share Oo Ar dir Oc Oo Fl -read Oc Oo Fl p Ar port Oc Oo Fl b Ar address Oc Oo Fl -expire Ar minutes Oc
+Share a directory and print
+.Ar port : Ns Ar code
+for one peer.
+The short form is
+.Cm s .
+.Bl -tag -width Ds
+.It Fl -read
+Share read-only.
+Every code of the share is then read-only.
+.It Fl p Ar port , Fl -port Ar port
+Listen on this TCP port.
+The default is a random port between 50000 and 59999.
+All shares of a user are served on one port, which is set when the first
+share is made.
+.It Fl b Ar address , Fl -bind Ar address
+Listen on this IPv4 address.
+The default is all addresses.
+.It Fl -expire Ar minutes
+Let the code work for this long.
+0 means it never expires.
+.El
+.It Cm invite Oo Ar dir Oc Oo Fl -read Oc Oo Fl -expire Ar minutes Oc
+Print
+.Ar port : Ns Ar code
+for one more peer of a share.
+With
+.Fl -read
+the code gives read-only access.
+The short form is
+.Cm i .
+.It Cm connect Ar host : Ns Ar port : Ns Ar code Oo Fl o Ar name Oc Oo Fl -cache Ar seconds Oc
+Mount a shared directory under the current one, with the name it has on
+the host.
+The short form is
+.Cm c .
+.Bl -tag -width Ds
+.It Fl o Ar name , Fl -name Ar name
+Mount under this name.
+The name must not exist.
+.It Fl -cache Ar seconds
+Trust what the host said about names, file attributes and small files
+for this long.
+The default is 5.
+With 0 the host is asked every time.
+.El
+.It Cm list
+Print all shares and mounts.
+The short form is
+.Cm ls .
+.It Cm peers Op Ar dir
+Print the peers of a share.
+The short form is
+.Cm p .
+.It Cm kick Ar number Op Ar dir
+Disconnect a peer for good.
+.Ar number
+is the one that
+.Cm peers
+prints.
+The short form is
+.Cm k .
+.It Cm revoke Op Ar dir
+Make the unused codes of a share stop working.
+The short form is
+.Cm r .
+.It Cm attach Op Ar dir
+Print what happens on a share or a mount until interrupted.
+The short form is
+.Cm a .
+.It Cm stop Op Ar dir
+Stop sharing a directory, or unmount one and remove it.
+.It Cm stop Fl -all
+Stop all shares and mounts.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev LOFUSE_DIR
+The directory of the server's socket and log.
+The default is
+.Pa $XDG_RUNTIME_DIR/lofuse ,
+or
+.Pa lofuse- Ns Ar uid
+in the temporary directory.
+Only its owner may be able to open it.
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 on success, 1 on failure and 2 when the command line is wrong.
+.Sh EXAMPLES
+Share the current directory:
+.Bd -literal -offset indent
+$ lofuse share
+50412:J_bg_B2S1g4LlnLF5nw59P7uAhM6HDp9jFGLtPlGnis
+.Ed
+.Pp
+Mount it on another machine:
+.Bd -literal -offset indent
+$ lofuse connect 10.0.0.1:50412:J_bg_B2S1g4LlnLF5nw59P7uAhM6HDp9jFGLtPlGnis
+.Ed
+.Sh SECURITY CONSIDERATIONS
+Whoever has an unused code can join the share, so a code is to be sent
+over a channel that is trusted.
+The connection is encrypted with the Noise protocol, with the code as the
+shared key.
