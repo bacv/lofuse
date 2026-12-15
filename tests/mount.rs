@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use common::{Machine, Proxy, TempDir, port_of, wait_for};
+use common::{Conditions, Machine, Relay, TempDir, port_of, wait_for};
 
 /// A host sharing `shared`, and a peer with `shared` mounted at `mounted`.
 struct Pair {
@@ -377,16 +377,16 @@ fn a_mount_survives_a_lost_connection() {
     fs::write(shared.join("big"), &big).unwrap();
     fs::create_dir_all(shared.join("dir")).unwrap();
     let (host, peer) = (
-        Machine::new("reconnect-host"),
-        Machine::new("reconnect-peer"),
+        Machine::new("reconnect-host").losing_connections_after(1.0),
+        Machine::new("reconnect-peer").losing_connections_after(1.0),
     );
     let line = host.ok(&shared, &["share"]);
-    let proxy = Proxy::new(port_of(&line));
+    let relay = Relay::new(port_of(&line), 1, Conditions::default());
     let code = line.split(':').nth(1).unwrap();
     let at = Pair::connect(
         &files,
         &peer,
-        &format!("127.0.0.1:{}:{code}", proxy.port),
+        &format!("127.0.0.1:{}:{code}", relay.port),
         &["--cache", "0"],
     );
 
@@ -396,7 +396,11 @@ fn a_mount_survives_a_lost_connection() {
     let dir = fs::File::open(at.join("dir")).unwrap();
 
     for round in 0..3 {
-        proxy.cut();
+        relay.cut();
+        wait_for("both ends to notice", || {
+            host.ok(&shared, &["peers"]).contains("away") && peer.list().contains("reconnecting")
+        });
+        relay.mend();
         wait_for("the peer to be back", || {
             host.ok(&shared, &["peers"]).contains("connected")
                 && fs::write(at.join("dir/new"), format!("{round}")).is_ok()
@@ -431,19 +435,21 @@ fn a_mount_ends_when_the_host_stays_away() {
     }
     let files = TempDir::new("giveup");
     let shared = files.dir("shared");
-    let host = Machine::new("giveup-host");
-    let peer = Machine::new("giveup-peer").giving_up_after(2);
+    let host = Machine::new("giveup-host").losing_connections_after(1.0);
+    let peer = Machine::new("giveup-peer")
+        .giving_up_after(2)
+        .losing_connections_after(1.0);
     let line = host.ok(&shared, &["share"]);
-    let proxy = Proxy::new(port_of(&line));
+    let relay = Relay::new(port_of(&line), 2, Conditions::default());
     let code = line.split(':').nth(1).unwrap();
     let at = Pair::connect(
         &files,
         &peer,
-        &format!("127.0.0.1:{}:{code}", proxy.port),
+        &format!("127.0.0.1:{}:{code}", relay.port),
         &[],
     );
 
-    proxy.close();
+    relay.cut();
     wait_for("the peer to notice", || {
         peer.list().contains("reconnecting")
     });

@@ -1,7 +1,7 @@
 # lofuse spec
 
-lofuse shares a local directory with remote peers over an existing connection (WireGuard,
-SSH tunnel, LAN), in userspace, without admin rights. Linux and macOS.
+lofuse shares a local directory with remote peers over an existing network (WireGuard, VPN,
+LAN), in userspace, without admin rights. Linux and macOS.
 
 ## 1. Server
 
@@ -13,7 +13,7 @@ it is not running.
 1.3 Commands talk to the server over a unix socket in a directory only the same user can open.
 Commands are never reachable from the network.
 
-1.4 The server listens for peers on one TCP port for all shares, by default a random port in the 50k
+1.4 The server listens for peers on one UDP port for all shares, by default a random port in the 50k
 range. It listens only while there is at least one share.
 
 1.5 User can set the port with `-p` flag and the address with `-b` flag when the first share is
@@ -84,8 +84,9 @@ different, non existing name.
 4.6 If the connection is lost, lofuse reconnects on its own (5.6). Until then the directory stays
 and file operations in it fail with an error.
 
-4.7 lofuse gives up after 10 minutes without a connection, or at once when the host stopped the
-share or no longer accepts this peer. The directory is then unmounted and removed. The reason is
+4.7 lofuse gives up after 10 minutes without a connection, or at once when the host says that it
+stopped the share or kicked this peer. A host that does not answer is tried until then: it cannot
+be told apart from one that is away (5.2). The directory is then unmounted and removed. The reason is
 kept and shown by `lofuse list` until the user has seen it once.
 
 ## 5. Connection
@@ -137,4 +138,32 @@ the user who shared.
 
 ## 8. Transport
 
-8.1 TCP over IPv4.
+8.1 UDP over IPv4. One port carries all shares and all peers.
+
+8.2 Every packet is encrypted with the keys of its connection (5.1), except the first, which is made
+with the code (5.2). The first packet is padded to the largest packet size, so that the answer is
+never larger than what asked for it.
+
+8.3 A peer sends the first packet again until the answer comes. The host answers a first packet it
+already accepted with the same answer, and does not use up another code for it (5.3).
+
+8.4 lofuse hands over the data in order and without gaps. It sends lost packets again on its own.
+A packet counts as lost once 3 packets sent after it are acknowledged, or once one of them is and a
+round trip and an eighth has passed since it was sent. A packet that was counted as lost but then
+arrives was only overtaken; from then on that many later packets must be acknowledged, up to 64.
+When nothing is acknowledged for a little more than a round trip, what is unacknowledged is sent
+again. On a path that loses more than a tenth of its packets, a small packet sent alone, and a
+repair while few packets are under way, are sent twice. A packet that comes twice, or is replayed by
+someone else, is dropped.
+
+8.5 Packets are at most 1200 bytes. The sending rate follows the delay on the path; random loss
+alone does not slow it down.
+
+8.6 A peer may change its address while connected. The connection goes on with the address the last
+valid packet came from.
+
+8.7 A connection that hears nothing from the other end for 30 seconds is lost (4.6). An idle end
+sends a small packet about every 2 seconds so that this does not happen while the other end is there.
+
+8.8 An end that closes the connection tells the other end, which then knows that its peer left and
+was not lost.

@@ -14,8 +14,8 @@
 .Fl -version
 .Sh DESCRIPTION
 .Nm
-shares a directory with other machines over a connection that already
-exists, such as a WireGuard or SSH tunnel or a local network, and mounts
+shares a directory with other machines over a network that already
+exists, such as WireGuard, a VPN or a local network, and mounts
 directories that others share.
 It runs in userspace and needs no administrator rights.
 .Pp
@@ -53,7 +53,7 @@ The short form is
 Share read-only.
 Every code of the share is then read-only.
 .It Fl p Ar port , Fl -port Ar port
-Listen on this TCP port.
+Listen on this UDP port.
 The default is a random port between 50000 and 59999.
 All shares of a user are served on one port, which is set when the first
 share is made.

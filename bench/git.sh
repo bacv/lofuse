@@ -1,11 +1,12 @@
 #!/bin/bash
-# Times git commands in a repository mounted over a delayed link.
-# usage: bench/git.sh [LOFUSE_BINARY] [DELAY_MS_EACH_WAY] [REPO_TO_COPY]
+# Times git commands in a repository mounted over a delayed, lossy link.
+# usage: bench/git.sh [LOFUSE_BINARY] [DELAY_MS_EACH_WAY] [LOSS_PERCENT_EACH_WAY] [REPO_TO_COPY]
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=$(realpath "${1:-$HERE/../target/release/lofuse}")
 DELAY=${2:-10}
-REPO=$(realpath "${3:-$HERE/..}")
+LOSS=${3:-0}
+REPO=$(realpath "${4:-$HERE/..}")
 WORK=${LOFUSE_BENCH_DIR:-${TMPDIR:-/tmp}/lofuse-git-bench}
 HOST_PORT=56021
 PROXY_PORT=56022
@@ -16,7 +17,7 @@ git clone -q --no-hardlinks "$REPO" "$WORK/share"
 git -C "$WORK/share" repack -q -a -d
 export LOFUSE_DIR
 LINE=$(cd "$WORK/share" && LOFUSE_DIR=$WORK/host "$BIN" share -b 127.0.0.1 -p $HOST_PORT)
-python3 "$HERE/delay.py" $PROXY_PORT $HOST_PORT "$DELAY" &
+python3 "$HERE/relay.py" $PROXY_PORT $HOST_PORT "$DELAY" "$LOSS" &
 PROXY=$!
 sleep 0.4
 (cd "$WORK/remote" && LOFUSE_DIR=$WORK/peer "$BIN" connect "127.0.0.1:$PROXY_PORT:${LINE#*:}" -o repo > /dev/null)
@@ -31,7 +32,7 @@ time_it() {
 }
 
 FILE=$(git ls-files 'src/*.rs' | head -1)
-echo "round trip $((DELAY * 2)) ms, $(git ls-files | wc -l) files, $(git rev-list --count HEAD) commits"
+echo "round trip $((DELAY * 2)) ms, $LOSS% lost each way, $(git ls-files | wc -l) files, $(git rev-list --count HEAD) commits"
 time_it "status (first)" git status
 time_it "status (again)" git status
 sleep 6

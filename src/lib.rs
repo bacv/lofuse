@@ -1,4 +1,5 @@
 pub mod args;
+pub mod channel;
 pub mod cli;
 pub mod client;
 pub mod code;
@@ -9,6 +10,8 @@ pub mod events;
 pub mod fs;
 pub mod host;
 pub mod net;
+pub mod packet;
+pub mod reliable;
 pub mod secure;
 pub mod server;
 pub mod sys;

@@ -26,6 +26,10 @@ fuser = { version = "0.20.0", features = ["experimental-macos-nfs"] }
 [profile.release]
 debug = false
 
+# Encryption in dependencies is too slow unoptimised for the transfer tests.
+[profile.dev.package."*"]
+opt-level = 2
+
 [lints.clippy]
 
 # Cargo and allowed cargo warnings (new lints will warn by default)
