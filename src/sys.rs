@@ -9,9 +9,9 @@ use std::{
     fs::File,
     io, mem,
     mem::MaybeUninit,
-    net::TcpStream,
+    net::UdpSocket,
     os::{
-        fd::{AsRawFd as _, RawFd},
+        fd::AsRawFd as _,
         unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
     },
     path::Path,
@@ -23,18 +23,8 @@ use libc::c_int;
 
 use crate::wire::StatFs;
 
-/// Idle time, then probes: a silent peer is dropped after 30 + 3 * 10 s.
-const KEEPALIVE_IDLE_SECS: c_int = 30;
-const KEEPALIVE_INTERVAL_SECS: c_int = 10;
-const KEEPALIVE_PROBES: c_int = 3;
-/// How long sent data may stay unacknowledged; keepalive does not probe then.
-const UNACKNOWLEDGED_LIMIT_SECS: c_int = 60;
-
 #[cfg(target_vendor = "apple")]
 const NAME_MAX: u32 = 255;
-/// From `<netinet/tcp.h>`; the libc crate does not have it.
-#[cfg(target_vendor = "apple")]
-const TCP_RXT_CONNDROPTIME: c_int = 0x80;
 
 static TERMINATED: AtomicBool = AtomicBool::new(false);
 
@@ -79,20 +69,22 @@ pub fn terminated() -> bool {
     TERMINATED.load(Ordering::Relaxed)
 }
 
-/// Makes a connection whose other end went away without closing it fail
-/// within about a minute, idle or not.
-pub fn keepalive(stream: &TcpStream) -> io::Result<()> {
-    let fd = stream.as_raw_fd();
-    set_socket_option(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
-    set_socket_option(
-        fd,
-        libc::IPPROTO_TCP,
-        libc::TCP_KEEPINTVL,
-        KEEPALIVE_INTERVAL_SECS,
-    )?;
-    set_socket_option(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_PROBES)?;
-
-    set_dead_peer_limits(fd)
+/// Asks for socket buffers of `bytes` each way. The system may grant less,
+/// or refuse, and the socket still works.
+pub fn enlarge_buffers(socket: &UdpSocket, bytes: usize) {
+    let bytes = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+    for name in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        // SAFETY: `bytes` is a live c_int and the length passed is its size.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const bytes).cast(),
+                size_of::<c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 /// Sets the times of `path` itself, even if it is a symbolic link.
@@ -163,51 +155,6 @@ fn set_signal_action(signal: c_int, handler: libc::sighandler_t) {
     debug_assert_eq!(result, 0, "signal {signal} must accept a handler");
 }
 
-fn set_socket_option(fd: RawFd, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
-    // SAFETY: `value` is a live c_int and the length passed is its size.
-    let result = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            (&raw const value).cast(),
-            size_of::<c_int>() as libc::socklen_t,
-        )
-    };
-
-    check(result)
-}
-
-#[cfg(target_os = "linux")]
-fn set_dead_peer_limits(fd: RawFd) -> io::Result<()> {
-    set_socket_option(
-        fd,
-        libc::IPPROTO_TCP,
-        libc::TCP_KEEPIDLE,
-        KEEPALIVE_IDLE_SECS,
-    )?;
-    let limit_ms = UNACKNOWLEDGED_LIMIT_SECS * 1000;
-
-    set_socket_option(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, limit_ms)
-}
-
-#[cfg(target_vendor = "apple")]
-fn set_dead_peer_limits(fd: RawFd) -> io::Result<()> {
-    set_socket_option(
-        fd,
-        libc::IPPROTO_TCP,
-        libc::TCP_KEEPALIVE,
-        KEEPALIVE_IDLE_SECS,
-    )?;
-
-    set_socket_option(
-        fd,
-        libc::IPPROTO_TCP,
-        TCP_RXT_CONNDROPTIME,
-        UNACKNOWLEDGED_LIMIT_SECS,
-    )
-}
-
 #[cfg(target_os = "linux")]
 const fn name_max(raw: &libc::statfs) -> u32 {
     raw.f_namelen as u32
@@ -249,9 +196,7 @@ fn check(result: c_int) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        env, fs::OpenOptions, net::TcpListener, os::unix::fs::symlink, path::PathBuf, process,
-    };
+    use std::{env, fs::OpenOptions, os::unix::fs::symlink, path::PathBuf, process};
 
     use super::*;
 
@@ -334,13 +279,6 @@ mod tests {
         assert!(stat.blocks >= stat.bfree);
         assert!(stat.namelen > 0);
         assert_eq!(stat.fsid, fs::metadata(&dir).unwrap().dev());
-    }
-
-    #[test]
-    fn keepalive_applies_to_a_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        keepalive(&stream).unwrap();
     }
 
     #[test]

@@ -12,9 +12,12 @@ pub const NOISE_PARAMS: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 
 pub const FIRST_MESSAGE_LEN: usize = EPHEMERAL_KEY_LEN + TAG_LEN;
 
-const EPHEMERAL_KEY_LEN: usize = 32;
+/// How much longer the answer is than the payload it carries.
+pub const ANSWER_OVERHEAD: usize = EPHEMERAL_KEY_LEN + TAG_LEN;
 
-const TAG_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
+
+const EPHEMERAL_KEY_LEN: usize = 32;
 
 const MAX_MESSAGE_LEN: usize = 65535;
 
@@ -24,10 +27,11 @@ const LENGTH_PREFIX_LEN: usize = 2;
 
 const PSK_LOCATION: u8 = 0;
 
-/// Binds the handshake to lofuse. It carries no version on purpose: a peer of
-/// another version still completes the handshake and can then tell from the
-/// hello that the host is incompatible, instead of being refused.
-const PROLOGUE: &[u8] = b"lofuse/2";
+/// Binds the handshake to this protocol. It carries no version on purpose: a
+/// peer of another version still completes the handshake and can then tell
+/// from the application's hello that the host is incompatible, instead of
+/// being refused.
+const PROLOGUE: &[u8] = b"noise-code-channel";
 
 pub type FirstMessage = [u8; FIRST_MESSAGE_LEN];
 
@@ -45,6 +49,9 @@ pub struct Keys(Arc<StatelessTransportState>);
 
 /// The host's side of a handshake whose first message matched a code.
 pub struct Matched(HandshakeState);
+
+/// The joining side of a handshake whose first message is sent.
+pub struct Initiator(HandshakeState);
 
 /// Decrypts the peer's transport messages into a byte stream.
 pub struct SecureReader<R> {
@@ -85,6 +92,15 @@ impl Keys {
         Ok(Self(Arc::new(transport)))
     }
 
+    /// Encrypts one packet; `nonce` must never repeat with these keys.
+    pub fn seal(&self, nonce: u64, plaintext: &[u8], out: &mut [u8]) -> Result<usize, snow::Error> {
+        self.0.write_message(nonce, plaintext, out)
+    }
+
+    pub fn open(&self, nonce: u64, sealed: &[u8], out: &mut [u8]) -> Result<usize, snow::Error> {
+        self.0.read_message(nonce, sealed, out)
+    }
+
     pub fn reader<R: Read>(&self, inner: R) -> SecureReader<R> {
         SecureReader {
             keys: self.clone(),
@@ -108,20 +124,26 @@ impl Keys {
     }
 }
 
+/// Starts a handshake as the joining peer.
+pub fn start(code: &Code) -> Result<(Initiator, FirstMessage), snow::Error> {
+    let mut handshake = builder(code)?.build_initiator()?;
+    let mut first = [0; FIRST_MESSAGE_LEN];
+    handshake.write_message(&[], &mut first)?;
+
+    Ok((Initiator(handshake), first))
+}
+
 /// Connects as the joining peer. Returns the keys and the host's hello.
 pub fn initiate<S: Read + Write>(
     stream: &mut S,
     code: &Code,
 ) -> Result<(Keys, Vec<u8>), SecureError> {
-    let mut handshake = builder(code)?.build_initiator()?;
-    send_handshake_message(stream, &mut handshake, &[])?;
-    let mut reply = vec![0; read_length(stream)?];
-    stream.read_exact(&mut reply)?;
-    let mut hello = vec![0; MAX_MESSAGE_LEN];
-    let hello_len = handshake.read_message(&reply, &mut hello)?;
-    hello.truncate(hello_len);
+    let (initiator, first) = start(code)?;
+    send_frame(stream, &first)?;
+    let mut answer = vec![0; read_length(stream)?];
+    stream.read_exact(&mut answer)?;
 
-    Ok((Keys::established(handshake)?, hello))
+    Ok(initiator.finish(&answer)?)
 }
 
 /// Reads a joining peer's first message, or `None` if it is not one.
@@ -144,16 +166,26 @@ pub fn matches(code: &Code, first: &FirstMessage) -> Option<Matched> {
     Some(Matched(handshake))
 }
 
+/// Makes the answer that carries `payload` and completes the handshake.
+pub fn answer(matched: Matched, payload: &[u8]) -> Result<(Keys, Vec<u8>), snow::Error> {
+    let Matched(mut handshake) = matched;
+    let mut message = vec![0; ANSWER_OVERHEAD + payload.len()];
+    let len = handshake.write_message(payload, &mut message)?;
+    message.truncate(len);
+
+    Ok((Keys::established(handshake)?, message))
+}
+
 /// Answers the peer with the hello, which completes the handshake.
 pub fn accept(
     stream: &mut impl Write,
     matched: Matched,
     hello: &[u8],
 ) -> Result<Keys, SecureError> {
-    let Matched(mut handshake) = matched;
-    send_handshake_message(stream, &mut handshake, hello)?;
+    let (keys, message) = answer(matched, hello)?;
+    send_frame(stream, &message)?;
 
-    Ok(Keys::established(handshake)?)
+    Ok(keys)
 }
 
 fn builder(code: &Code) -> Result<Builder<'_>, snow::Error> {
@@ -162,15 +194,10 @@ fn builder(code: &Code) -> Result<Builder<'_>, snow::Error> {
         .psk(PSK_LOCATION, code)
 }
 
-fn send_handshake_message(
-    stream: &mut impl Write,
-    handshake: &mut HandshakeState,
-    payload: &[u8],
-) -> Result<(), SecureError> {
-    let mut frame = vec![0; LENGTH_PREFIX_LEN + MAX_MESSAGE_LEN];
-    let len = handshake.write_message(payload, &mut frame[LENGTH_PREFIX_LEN..])?;
-    frame[..LENGTH_PREFIX_LEN].copy_from_slice(&length_prefix(len));
-    frame.truncate(LENGTH_PREFIX_LEN + len);
+fn send_frame(stream: &mut impl Write, message: &[u8]) -> Result<(), SecureError> {
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_LEN + message.len());
+    frame.extend_from_slice(&length_prefix(message.len()));
+    frame.extend_from_slice(message);
     stream.write_all(&frame)?;
     stream.flush()?;
 
@@ -207,6 +234,18 @@ fn read_retrying(stream: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             result => return result,
         }
+    }
+}
+
+impl Initiator {
+    /// Reads the host's answer. Returns the keys and the payload it carried.
+    pub fn finish(self, answer: &[u8]) -> Result<(Keys, Vec<u8>), snow::Error> {
+        let Self(mut handshake) = self;
+        let mut payload = vec![0; answer.len()];
+        let len = handshake.read_message(answer, &mut payload)?;
+        payload.truncate(len);
+
+        Ok((Keys::established(handshake)?, payload))
     }
 }
 
@@ -435,5 +474,34 @@ mod tests {
             panic!("the join succeeded without an answer");
         };
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_datagram_handshake_agrees_on_keys() {
+        let (initiator, first) = start(&CODE).unwrap();
+        let (host_keys, answer_message) =
+            answer(matches(&CODE, &first).unwrap(), b"hello").unwrap();
+        assert_eq!(answer_message.len(), ANSWER_OVERHEAD + b"hello".len());
+        let (keys, hello) = initiator.finish(&answer_message).unwrap();
+        assert_eq!(hello, b"hello");
+        let mut sealed = [0; 64];
+        let len = keys.seal(7, b"ping", &mut sealed).unwrap();
+        assert_eq!(len, b"ping".len() + TAG_LEN);
+        let mut opened = [0; 64];
+        assert_eq!(host_keys.open(7, &sealed[..len], &mut opened).unwrap(), 4);
+        assert_eq!(&opened[..4], b"ping");
+        assert!(host_keys.open(8, &sealed[..len], &mut opened).is_err());
+        sealed[0] ^= 1;
+        assert!(host_keys.open(7, &sealed[..len], &mut opened).is_err());
+    }
+
+    #[test]
+    fn an_answer_from_another_code_is_refused() {
+        let (initiator, first) = start(&CODE).unwrap();
+        let (other_initiator, other_first) = start(&[6; 32]).unwrap();
+        drop(other_initiator);
+        let (_, wrong) = answer(matches(&[6; 32], &other_first).unwrap(), b"").unwrap();
+        assert!(matches(&[6; 32], &first).is_none());
+        assert!(initiator.finish(&wrong).is_err());
     }
 }

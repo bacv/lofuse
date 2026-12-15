@@ -1,20 +1,21 @@
 use std::{
     io::Write as _,
     mem,
-    net::{IpAddr, Shutdown, TcpStream},
+    net::IpAddr,
     os::unix::ffi::OsStrExt as _,
     sync::{Arc, Mutex, MutexGuard},
+    thread,
     time::{Duration, Instant},
 };
 
 use crate::{
+    channel::{AcceptError, Channel, Closer, Hail, Reader, Writer},
     code,
     code::Code,
     events::{Event, Events},
-    net,
     net::Hello,
     secure,
-    secure::{FirstMessage, Matched, SecureError, SecureReader, SecureWriter},
+    secure::{FirstMessage, Matched},
     server,
     server::{Ending, Share},
     wire,
@@ -36,7 +37,7 @@ pub struct HostShare {
     state: Mutex<State>,
 }
 
-type SharedWriter = Arc<Mutex<SecureWriter<TcpStream>>>;
+type SharedWriter = Arc<Mutex<Writer>>;
 
 struct Invitation {
     code: Code,
@@ -46,7 +47,7 @@ struct Invitation {
 
 struct Connection {
     id: u64,
-    stream: TcpStream,
+    closer: Closer,
     writer: SharedWriter,
 }
 
@@ -82,7 +83,7 @@ struct Session {
     connection_id: u64,
     read_only: bool,
     comeback: Code,
-    reader: SecureReader<TcpStream>,
+    reader: Reader,
     writer: SharedWriter,
 }
 
@@ -103,7 +104,7 @@ impl Connection {
     }
 
     fn hang_up(&self) {
-        drop(self.stream.shutdown(Shutdown::Both));
+        self.closer.close();
     }
 }
 
@@ -290,18 +291,18 @@ impl HostShare {
     }
 
     /// Serves the peer if its first message was made with one of this share's
-    /// codes. Otherwise gives the untouched connection back.
-    pub fn serve(&self, mut stream: TcpStream, first: &FirstMessage) -> Result<(), TcpStream> {
+    /// codes. Otherwise gives the hail back unanswered.
+    pub fn admit<'a>(self: &Arc<Self>, hail: Hail<'a>) -> Result<(), Hail<'a>> {
         let mut state = self.state();
-        let Some((matched, admission)) = state.admit(first) else {
+        let Some((matched, admission)) = state.admit(hail.first()) else {
             drop(state);
 
-            return Err(stream);
+            return Err(hail);
         };
-        let session = self.open(&mut state, &mut stream, matched, admission);
+        let session = self.open(&mut state, hail, matched, admission);
         drop(state);
         if let Ok(session) = session {
-            self.run(session);
+            self.start(session);
         }
 
         Ok(())
@@ -313,21 +314,22 @@ impl HostShare {
     fn open(
         &self,
         state: &mut State,
-        stream: &mut TcpStream,
+        hail: Hail<'_>,
         matched: Matched,
         admission: Admission,
-    ) -> Result<Session, SecureError> {
+    ) -> Result<Session, AcceptError> {
         let (Admission::Invited { read_only } | Admission::Returning { read_only, .. }) = admission;
         let comeback = code::generate();
-        let addr = stream.peer_addr()?.ip();
-        let keys = secure::accept(stream, matched, &self.hello(read_only, comeback))?;
-        stream.set_read_timeout(None)?;
-        net::tune(stream)?;
-        let reader = keys.reader(stream.try_clone()?);
-        let writer = Arc::new(Mutex::new(keys.writer(stream.try_clone()?)));
+        let addr = hail.from().ip();
+        let Channel {
+            reader,
+            writer,
+            closer,
+        } = hail.accept(matched, &self.hello(read_only, comeback))?;
+        let writer = Arc::new(Mutex::new(writer));
         let connection = Connection {
             id: state.next_connection_id(),
-            stream: stream.try_clone()?,
+            closer,
             writer: Arc::clone(&writer),
         };
         let connection_id = connection.id;
@@ -350,6 +352,18 @@ impl HostShare {
             reader,
             writer,
         })
+    }
+
+    /// Serves the session on a thread of its own.
+    fn start(self: &Arc<Self>, session: Session) {
+        let (number, connection_id) = (session.number, session.connection_id);
+        let share = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("lofuse-peer".into())
+            .spawn(move || share.run(session));
+        if spawned.is_err() {
+            self.end(number, connection_id, Ending::Lost);
+        }
     }
 
     fn hello(&self, read_only: bool, comeback: Code) -> Vec<u8> {
@@ -444,64 +458,61 @@ impl HostShare {
 mod tests {
     use std::{
         env,
-        net::{Ipv4Addr, TcpListener},
-        thread,
+        net::{Ipv4Addr, UdpSocket},
     };
 
     use super::*;
     use crate::{
+        channel::Endpoint,
         code::Target,
+        net,
         net::{JoinError, Link},
+        packet,
+        reliable::Limits,
         secure::FIRST_MESSAGE_LEN,
         wire::Tmsg,
     };
 
-    fn host(share: &Arc<HostShare>) -> u16 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+    const PATIENCE: Duration = Duration::from_millis(500);
+
+    fn host(share: &Arc<HostShare>) -> Endpoint {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let share = Arc::clone(share);
-        thread::spawn(move || {
-            for stream in listener.incoming().map_while(Result::ok) {
-                let share = Arc::clone(&share);
-                thread::spawn(move || greet(&share, stream));
-            }
-        });
 
-        port
-    }
-
-    fn greet(share: &HostShare, mut stream: TcpStream) {
-        if let Ok(Some(first)) = secure::read_first(&mut stream) {
-            drop(share.serve(stream, &first));
-        }
+        Endpoint::listen(
+            socket,
+            Limits::default(),
+            Box::new(move |hail| drop(share.admit(hail))),
+        )
+        .unwrap()
     }
 
     fn shared_dir() -> Arc<HostShare> {
         Arc::new(HostShare::new(Share::new(&env::temp_dir()).unwrap(), false))
     }
 
-    fn join(port: u16, code: Code) -> Result<Link, JoinError> {
-        net::join(&Target {
+    fn join(endpoint: &Endpoint, code: Code) -> Result<Link, JoinError> {
+        let target = Target {
             host: "127.0.0.1".into(),
-            port,
+            port: endpoint.local_addr().unwrap().port(),
             code,
-        })
+        };
+
+        net::join(&target, PATIENCE, Limits::default())
     }
 
-    fn request(link: &Link) {
+    fn request(link: &mut Link) {
         let version = Tmsg::Version {
             msize: wire::MAX_MSIZE,
             version: wire::VERSION.to_vec(),
         };
-        let mut writer = link.keys.writer(&link.stream);
-        writer.write_all(&version.encode(0)).unwrap();
-        wire::read_message(&mut link.keys.reader(&link.stream), wire::MAX_MSIZE).unwrap();
+        link.channel.writer.write_all(&version.encode(0)).unwrap();
+        wire::read_message(&mut link.channel.reader, wire::MAX_MSIZE).unwrap();
     }
 
-    fn last_message(link: &Link) -> Vec<u8> {
-        let mut reader = link.keys.reader(&link.stream);
+    fn last_message(mut link: Link) -> Vec<u8> {
         let mut last = Vec::new();
-        while let Ok(message) = wire::read_message(&mut reader, wire::MAX_MSIZE) {
+        while let Ok(message) = wire::read_message(&mut link.channel.reader, wire::MAX_MSIZE) {
             last = message;
         }
 
@@ -520,13 +531,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_first_message_is_given_back() {
+    fn an_unknown_first_message_gets_no_answer() {
         let share = shared_dir();
         share.invite(false, None);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        assert!(share.serve(stream, &[7; FIRST_MESSAGE_LEN]).is_err());
+        let endpoint = host(&share);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(PATIENCE)).unwrap();
+        let initiation = packet::initiation(1, &[7; FIRST_MESSAGE_LEN]);
+        peer.send_to(&initiation, endpoint.local_addr().unwrap())
+            .unwrap();
+        assert!(peer.recv(&mut [0; packet::MAX_DATAGRAM]).is_err());
         assert_eq!(share.unused(), 1);
     }
 
@@ -534,40 +548,44 @@ mod tests {
     fn a_comeback_code_lasts_until_the_first_request() {
         let share = shared_dir();
         let invitation = share.invite(false, None);
-        let port = host(&share);
+        let endpoint = host(&share);
 
-        let first = join(port, invitation).unwrap();
-        assert!(matches!(join(port, invitation), Err(JoinError::Refused)));
-        let lost_in_handshake = join(port, first.hello.comeback).unwrap();
-        let back = join(port, first.hello.comeback).unwrap();
-        request(&back);
+        let first = join(&endpoint, invitation).unwrap();
         assert!(matches!(
-            join(port, first.hello.comeback),
-            Err(JoinError::Refused)
+            join(&endpoint, invitation),
+            Err(JoinError::NoAnswer)
+        ));
+        let lost_in_handshake = join(&endpoint, first.hello.comeback).unwrap();
+        let mut back = join(&endpoint, first.hello.comeback).unwrap();
+        request(&mut back);
+        assert!(matches!(
+            join(&endpoint, first.hello.comeback),
+            Err(JoinError::NoAnswer)
         ));
         assert!(matches!(
-            join(port, lost_in_handshake.hello.comeback),
-            Err(JoinError::Refused)
+            join(&endpoint, lost_in_handshake.hello.comeback),
+            Err(JoinError::NoAnswer)
         ));
-        let again = join(port, back.hello.comeback).unwrap();
-        request(&again);
+        let mut again = join(&endpoint, back.hello.comeback).unwrap();
+        request(&mut again);
         assert_eq!(share.peers().len(), 1);
     }
 
     #[test]
     fn a_kicked_peer_is_told_and_cannot_come_back() {
         let share = shared_dir();
-        let port = host(&share);
-        let link = join(port, share.invite(false, None)).unwrap();
+        let endpoint = host(&share);
+        let link = join(&endpoint, share.invite(false, None)).unwrap();
+        let comeback = link.hello.comeback;
 
         assert!(share.kick(1));
         assert_eq!(
-            last_message(&link),
+            last_message(link),
             wire::bye(wire::RBYE, wire::BYE_KICKED)[4..]
         );
         assert!(matches!(
-            join(port, link.hello.comeback),
-            Err(JoinError::Refused)
+            join(&endpoint, comeback),
+            Err(JoinError::NoAnswer)
         ));
         assert!(!share.kick(1));
     }
@@ -575,13 +593,13 @@ mod tests {
     #[test]
     fn closing_tells_every_peer() {
         let share = shared_dir();
-        let port = host(&share);
-        let link = join(port, share.invite(true, None)).unwrap();
+        let endpoint = host(&share);
+        let link = join(&endpoint, share.invite(true, None)).unwrap();
         assert!(link.hello.read_only);
 
         share.close();
         assert_eq!(
-            last_message(&link),
+            last_message(link),
             wire::bye(wire::RBYE, wire::BYE_STOPPED)[4..]
         );
         assert!(share.peers().is_empty());

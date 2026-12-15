@@ -1,7 +1,7 @@
 # lofuse
 
-Share a local directory with another machine over a connection you already have (WireGuard,
-SSH tunnel, LAN). Runs in userspace without admin rights, on Linux and macOS.
+Share a local directory with another machine over a network you already have (WireGuard,
+VPN, LAN). Runs in userspace without admin rights, on Linux and macOS.
 
 ## Usage
 

@@ -1,35 +1,41 @@
 mod common;
 
-use std::{
-    fs,
-    io::{Read as _, Write as _},
-    net::{Shutdown, TcpStream},
-    os::unix::fs::symlink,
-    path::Path,
-};
+use std::{fs, net::UdpSocket, os::unix::fs::symlink, path::Path, time::Duration};
 
 use common::{Machine, TempDir, port_of, wait_for};
 use lofuse::{
+    channel::Channel,
     client::{Client, ROOT_FID, Transport},
-    code::{Target, parse_target},
+    code::{Target, generate, parse_target},
     net,
     net::{JoinError, Link},
-    wire,
+    packet,
+    reliable::Limits,
+    secure, wire,
     wire::{Rmsg, Tmsg},
 };
+
+const PATIENCE: Duration = Duration::from_secs(1);
 
 fn target(line: &str) -> Target {
     parse_target(&format!("127.0.0.1:{line}")).unwrap()
 }
 
+fn join(target: &Target) -> Result<Link, JoinError> {
+    net::join(target, PATIENCE, Limits::default())
+}
+
 fn client(link: Link) -> Client {
-    let reader = link.keys.reader(link.stream.try_clone().unwrap());
-    let closer = link.stream.try_clone().unwrap();
+    let Channel {
+        reader,
+        writer,
+        closer,
+    } = link.channel;
 
     Client::connect(Transport {
         reader: Box::new(reader),
-        writer: Box::new(link.keys.writer(link.stream)),
-        close: Box::new(move || drop(closer.shutdown(Shutdown::Both))),
+        writer: Box::new(writer),
+        close: Box::new(move || closer.close()),
     })
     .unwrap()
 }
@@ -86,13 +92,10 @@ fn a_code_works_once_and_selects_its_share() {
     let second = host.ok(&two, &["s"]);
     assert_eq!(port_of(&first), port_of(&second), "one port for all shares");
 
-    let peer = client(net::join(&target(&second)).unwrap());
+    let peer = client(join(&target(&second)).unwrap());
     assert_eq!(read(&peer, &["which"]).unwrap(), b"two");
-    assert!(matches!(
-        net::join(&target(&second)),
-        Err(JoinError::Refused)
-    ));
-    let other = client(net::join(&target(&first)).unwrap());
+    assert!(matches!(join(&target(&second)), Err(JoinError::NoAnswer)));
+    let other = client(join(&target(&first)).unwrap());
     assert_eq!(read(&other, &["which"]).unwrap(), b"one");
 
     let listed = host.list();
@@ -107,18 +110,21 @@ fn a_host_says_nothing_to_whoever_has_no_code() {
     let line = host.ok(files.path(), &["share"]);
     let mut wrong = target(&line);
     wrong.code[0] ^= 1;
-    assert!(matches!(net::join(&wrong), Err(JoinError::Refused)));
+    assert!(matches!(join(&wrong), Err(JoinError::NoAnswer)));
 
-    let mut first_message = vec![0, 48];
-    first_message.extend_from_slice(&[7; 48]);
-    for junk in [&b"GET / HTTP/1.0\r\n\r\n"[..], &first_message] {
-        let mut stream = TcpStream::connect(("127.0.0.1", port_of(&line))).unwrap();
-        stream.write_all(junk).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        let mut answer = Vec::new();
-        drop(stream.read_to_end(&mut answer));
-        assert!(answer.is_empty(), "the host answered {answer:?}");
+    let (_, first) = secure::start(&generate()).unwrap();
+    let initiation = packet::initiation(1, &first);
+    let unpadded = &initiation[..5 + secure::FIRST_MESSAGE_LEN];
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    for junk in [&b"GET / HTTP/1.0\r\n\r\n"[..], &initiation, unpadded] {
+        socket.send_to(junk, ("127.0.0.1", port_of(&line))).unwrap();
     }
+    let mut answer = [0; 2048];
+    assert!(
+        socket.recv(&mut answer).is_err(),
+        "the host answered something"
+    );
     assert!(host.list().contains("1 unused code"));
 }
 
@@ -131,7 +137,7 @@ fn a_peer_cannot_leave_the_shared_directory() {
     symlink("../secret", shared.join("link")).unwrap();
     symlink("..", shared.join("up")).unwrap();
     let host = Machine::new("escape-host");
-    let peer = client(net::join(&target(&host.ok(&shared, &["share"]))).unwrap());
+    let peer = client(join(&target(&host.ok(&shared, &["share"]))).unwrap());
 
     assert_eq!(read(&peer, &["inside"]).unwrap(), b"inside");
     assert_eq!(walk(&peer, &[".."]), Err(libc::EINVAL));
@@ -157,7 +163,7 @@ fn read_only_codes_cannot_change_anything() {
     let writable = host.ok(files.path(), &["share"]);
     let read_only = host.ok(files.path(), &["invite", "--read"]);
 
-    let link = net::join(&target(&read_only)).unwrap();
+    let link = join(&target(&read_only)).unwrap();
     assert!(link.hello.read_only);
     let reader = client(link);
     assert_eq!(read(&reader, &["file"]).unwrap(), b"data");
@@ -171,7 +177,7 @@ fn read_only_codes_cannot_change_anything() {
     };
     assert_eq!(reader.call(unlink), Err(libc::EROFS));
 
-    let link = net::join(&target(&writable)).unwrap();
+    let link = join(&target(&writable)).unwrap();
     assert!(!link.hello.read_only);
     let writer = client(link);
     assert!(create(&writer, "new").is_ok());
@@ -190,7 +196,7 @@ fn only_the_same_peer_can_come_back() {
     let host = Machine::new("comeback-host");
     let invite = target(&host.ok(files.path(), &["share"]));
 
-    let link = net::join(&invite).unwrap();
+    let link = join(&invite).unwrap();
     let comeback = Target {
         code: link.hello.comeback,
         ..invite.clone()
@@ -201,8 +207,8 @@ fn only_the_same_peer_can_come_back() {
     let peers = || host.ok(files.path(), &["p"]);
     wait_for("the peer to be away", || peers().contains("away"));
 
-    assert!(matches!(net::join(&invite), Err(JoinError::Refused)));
-    let link = net::join(&comeback).unwrap();
+    assert!(matches!(join(&invite), Err(JoinError::NoAnswer)));
+    let link = join(&comeback).unwrap();
     let next = Target {
         code: link.hello.comeback,
         ..invite
@@ -210,11 +216,11 @@ fn only_the_same_peer_can_come_back() {
     let peer = client(link);
     assert_eq!(read(&peer, &["file"]).unwrap(), b"data");
     assert!(peers().starts_with("1  127.0.0.1  rw  connected"));
-    assert!(matches!(net::join(&comeback), Err(JoinError::Refused)));
+    assert!(matches!(join(&comeback), Err(JoinError::NoAnswer)));
 
     peer.leave();
     wait_for("the peer to be forgotten", || peers().is_empty());
-    assert!(matches!(net::join(&next), Err(JoinError::Refused)));
+    assert!(matches!(join(&next), Err(JoinError::NoAnswer)));
 }
 
 #[test]
@@ -224,7 +230,7 @@ fn revoked_codes_and_kicked_peers_are_refused() {
     let first = target(&host.ok(files.path(), &["share"]));
     let second = target(&host.ok(files.path(), &["i"]));
 
-    let link = net::join(&first).unwrap();
+    let link = join(&first).unwrap();
     let comeback = Target {
         code: link.hello.comeback,
         ..first
@@ -234,13 +240,13 @@ fn revoked_codes_and_kicked_peers_are_refused() {
         host.ok(files.path(), &["revoke"]),
         "1 unused code cancelled"
     );
-    assert!(matches!(net::join(&second), Err(JoinError::Refused)));
+    assert!(matches!(join(&second), Err(JoinError::NoAnswer)));
     assert!(walk(&peer, &[]).is_ok(), "revoke leaves joined peers alone");
 
     host.ok(files.path(), &["kick", "1"]);
     wait_for("the kick to arrive", || peer.is_dead());
     assert_eq!(peer.bye(), Some(wire::BYE_KICKED));
-    assert!(matches!(net::join(&comeback), Err(JoinError::Refused)));
+    assert!(matches!(join(&comeback), Err(JoinError::NoAnswer)));
     assert_eq!(host.run(files.path(), &["kick", "1"]).code, 1);
 }
 
@@ -266,7 +272,7 @@ fn the_server_lives_as_long_as_there_is_something_to_hold() {
     host.ok(files.path(), &["stop"]);
     wait_for("the server to exit", || !host.running());
     wait_for("the port to close", || {
-        TcpStream::connect(("127.0.0.1", port_of(&line))).is_err()
+        UdpSocket::bind(("0.0.0.0", port_of(&line))).is_ok()
     });
 }
 

@@ -5,16 +5,14 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     io::Read as _,
-    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     os::unix::{
         ffi::OsStrExt as _,
         net::{UnixListener, UnixStream},
     },
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        Arc, Mutex, Weak, mpsc,
         mpsc::{Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -24,6 +22,7 @@ use std::{
 
 use crate::{
     args::{Args, ArgsError, Flag},
+    channel::{Channel, Endpoint, Hail},
     client::{Client, ClientError, Transport},
     code,
     code::{CodeError, Target},
@@ -33,8 +32,8 @@ use crate::{
     fs::Mount,
     host::HostShare,
     net,
-    net::{HANDSHAKE_TIMEOUT, JoinError, Link},
-    secure,
+    net::{JOIN_PATIENCE, JoinError, Link},
+    reliable::{DEFAULT_LIVENESS, Limits},
     server::Share,
     sys, wire,
 };
@@ -129,11 +128,6 @@ enum End {
     Gone(Gone),
 }
 
-enum Attempt {
-    Refused,
-    Failed,
-}
-
 enum Found {
     Share(Arc<HostShare>),
     Mount(Arc<Mounted>),
@@ -143,6 +137,7 @@ struct Daemon {
     held: Mutex<Held>,
     activity: Mutex<Activity>,
     give_up: Duration,
+    limits: Limits,
 }
 
 #[derive(Default)]
@@ -165,7 +160,7 @@ struct Ended {
 
 struct PeerListener {
     addr: SocketAddrV4,
-    closed: Arc<AtomicBool>,
+    endpoint: Endpoint,
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +190,7 @@ struct Supervisor {
     target: Target,
     stop: Receiver<()>,
     give_up: Duration,
+    limits: Limits,
 }
 
 /// What a command prints, sent back to the `lofuse` that asked.
@@ -216,7 +212,7 @@ pub fn run() -> Result<(), ControlError> {
     sys::catch_signals();
     let socket = dir.join("sock");
     let listener = bind_control(&socket)?;
-    let daemon = Arc::new(Daemon::new(give_up_from_env()));
+    let daemon = Arc::new(Daemon::new(give_up_from_env(), limits_from_env()));
     serve_commands(&daemon, &listener);
     drop(fs::remove_file(&socket));
     daemon.stop_everything();
@@ -252,6 +248,18 @@ fn give_up_from_env() -> Duration {
         .map_or(DEFAULT_GIVE_UP, Duration::from_secs)
 }
 
+fn limits_from_env() -> Limits {
+    let liveness = env::var("LOFUSE_LIVENESS_SECS")
+        .ok()
+        .and_then(|secs| secs.parse().ok())
+        .map_or(DEFAULT_LIVENESS, Duration::from_secs_f64);
+
+    Limits {
+        liveness,
+        ..Limits::default()
+    }
+}
+
 /// Accepting is polled, so that a signal or an empty server is noticed.
 fn serve_commands(daemon: &Arc<Daemon>, listener: &UnixListener) {
     while !sys::terminated() && !daemon.may_exit() {
@@ -270,26 +278,29 @@ fn stop_requested(stop: &Receiver<()>, wait: Duration) -> bool {
     !matches!(stop.recv_timeout(wait), Err(RecvTimeoutError::Timeout))
 }
 
-fn transport(link: Link) -> io::Result<Transport> {
-    let reader = link.keys.reader(link.stream.try_clone()?);
-    let closer = link.stream.try_clone()?;
+fn transport(link: Link) -> Transport {
+    let Channel {
+        reader,
+        writer,
+        closer,
+    } = link.channel;
 
-    Ok(Transport {
+    Transport {
         reader: Box::new(reader),
-        writer: Box::new(link.keys.writer(link.stream)),
-        close: Box::new(move || drop(closer.shutdown(Shutdown::Both))),
-    })
+        writer: Box::new(writer),
+        close: Box::new(move || closer.close()),
+    }
 }
 
-fn bind_peers(wanted: Wanted) -> io::Result<TcpListener> {
+fn bind_peers(wanted: Wanted) -> io::Result<UdpSocket> {
     let ip = wanted.ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
     if let Some(port) = wanted.port {
-        return TcpListener::bind(SocketAddrV4::new(ip, port));
+        return UdpSocket::bind(SocketAddrV4::new(ip, port));
     }
     let mut last = io::Error::from(io::ErrorKind::AddrInUse);
     for _ in 0..PORT_TRIES {
-        match TcpListener::bind(SocketAddrV4::new(ip, random_port())) {
-            Ok(listener) => return Ok(listener),
+        match UdpSocket::bind(SocketAddrV4::new(ip, random_port())) {
+            Ok(socket) => return Ok(socket),
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => last = err,
             Err(err) => return Err(err),
         }
@@ -304,41 +315,24 @@ fn random_port() -> u16 {
     FIRST_RANDOM_PORT + u16::from_le_bytes([low, high]) % RANDOM_PORTS
 }
 
-fn bound_addr(listener: &TcpListener) -> io::Result<SocketAddrV4> {
-    match listener.local_addr()? {
+fn bound_addr(socket: &UdpSocket) -> io::Result<SocketAddrV4> {
+    match socket.local_addr()? {
         SocketAddr::V4(addr) => Ok(addr),
         SocketAddr::V6(_) => Err(io::ErrorKind::Unsupported.into()),
     }
 }
 
-fn accept_peers(daemon: &Arc<Daemon>, listener: &TcpListener, closed: &AtomicBool) {
-    for stream in listener.incoming() {
-        if closed.load(Ordering::SeqCst) {
-            break;
-        }
-        match stream {
-            Ok(stream) => daemon.start_peer(stream),
-            Err(err) => {
-                eprintln!("lofuse: accepting a peer: {err}");
-                thread::sleep(POLL);
-            }
-        }
-    }
-}
-
-/// Hands the connection to the share whose code its first message was made
-/// with. Whoever has no code gets no answer at all.
-fn welcome_peer(shares: Vec<Arc<HostShare>>, mut stream: TcpStream) {
-    if stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err() {
-        return;
-    }
-    let Ok(Some(first)) = secure::read_first(&mut stream) else {
+/// Hands the first message to the share whose code it was made with.
+/// Whoever has no code gets no answer at all.
+fn welcome_peer(daemon: &Weak<Daemon>, mut hail: Hail<'_>) {
+    let Some(daemon) = daemon.upgrade() else {
         return;
     };
+    let shares = daemon.held.lock().unwrap().shares.clone();
     for share in shares {
-        match share.serve(stream, &first) {
+        match share.admit(hail) {
             Ok(()) => return,
-            Err(untouched) => stream = untouched,
+            Err(unanswered) => hail = unanswered,
         }
     }
 }
@@ -463,7 +457,7 @@ fn age(elapsed: Duration) -> String {
 }
 
 impl Daemon {
-    fn new(give_up: Duration) -> Self {
+    fn new(give_up: Duration, limits: Limits) -> Self {
         Self {
             held: Mutex::default(),
             activity: Mutex::new(Activity {
@@ -471,6 +465,7 @@ impl Daemon {
                 since: Instant::now(),
             }),
             give_up,
+            limits,
         }
     }
 
@@ -592,16 +587,6 @@ impl Daemon {
         Ok(port)
     }
 
-    fn start_peer(self: &Arc<Self>, stream: TcpStream) {
-        let shares = self.held.lock().unwrap().shares.clone();
-        let spawned = thread::Builder::new()
-            .name("lofuse-peer".into())
-            .spawn(move || welcome_peer(shares, stream));
-        if let Err(err) = spawned {
-            eprintln!("lofuse: cannot start a thread: {err}");
-        }
-    }
-
     fn invite(&self, cwd: &Path, args: &[OsString], out: &mut Output) -> Result<(), CommandError> {
         let args = Args::parse(args, INVITE_FLAGS, 1)?;
         let lifetime = args.code_lifetime()?;
@@ -632,7 +617,7 @@ impl Daemon {
         if let Some(chosen) = &chosen {
             check_free(&parent.join(plain_name(chosen)?))?;
         }
-        let link = net::join(&target)?;
+        let link = net::join(&target, JOIN_PATIENCE, self.limits)?;
         let offered = OsStr::from_bytes(&link.hello.name).to_owned();
         let point = parent.join(plain_name(chosen.as_ref().unwrap_or(&offered))?);
         let read_only = link.hello.read_only;
@@ -655,11 +640,7 @@ impl Daemon {
             code: link.hello.comeback,
             ..target
         };
-        let failed_mount = |source| CommandError::Mount {
-            path: point.to_owned(),
-            source,
-        };
-        let client = Arc::new(Client::connect(transport(link).map_err(failed_mount)?)?);
+        let client = Arc::new(Client::connect(transport(link))?);
         // The host has counted this peer in, so it is told when the mount
         // does not come about.
         make_mountpoint(point).inspect_err(|_| client.leave())?;
@@ -696,6 +677,7 @@ impl Daemon {
             target: comeback,
             stop: stopped,
             give_up: self.give_up,
+            limits: self.limits,
         };
         // Held across the spawn, so that a mount that ends at once is
         // forgotten only after it was added.
@@ -916,30 +898,18 @@ impl Held {
 
 impl PeerListener {
     fn open(daemon: &Arc<Daemon>, wanted: Wanted) -> io::Result<Self> {
-        let listener = bind_peers(wanted)?;
-        let addr = bound_addr(&listener)?;
-        let closed = Arc::new(AtomicBool::new(false));
-        let (daemon, closing) = (Arc::clone(daemon), Arc::clone(&closed));
-        thread::Builder::new()
-            .name("lofuse-listen".into())
-            .spawn(move || accept_peers(&daemon, &listener, &closing))?;
+        let socket = bind_peers(wanted)?;
+        let addr = bound_addr(&socket)?;
+        let limits = daemon.limits;
+        let daemon = Arc::downgrade(daemon);
+        let admit = Box::new(move |hail: Hail<'_>| welcome_peer(&daemon, hail));
+        let endpoint = Endpoint::listen(socket, limits, admit)?;
 
-        Ok(Self { addr, closed })
+        Ok(Self { addr, endpoint })
     }
 
-    /// Stops listening. The accepting thread notices on the connection made
-    /// here to wake it.
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let ip = if self.addr.ip().is_unspecified() {
-            Ipv4Addr::LOCALHOST
-        } else {
-            *self.addr.ip()
-        };
-        drop(TcpStream::connect_timeout(
-            &SocketAddrV4::new(ip, self.addr.port()).into(),
-            HANDSHAKE_TIMEOUT,
-        ));
+        self.endpoint.close();
     }
 }
 
@@ -1086,10 +1056,9 @@ impl Supervisor {
         let mut delay = FIRST_RETRY;
 
         loop {
-            match self.try_reconnect() {
-                Ok(()) => return Ok(()),
-                Err(Attempt::Refused) => return Err(End::Gone(Gone::NotAccepted)),
-                Err(Attempt::Failed) => {}
+            let left = self.give_up.saturating_sub(lost_at.elapsed());
+            if self.try_reconnect(JOIN_PATIENCE.min(left)) {
+                return Ok(());
             }
             let left = self.give_up.saturating_sub(lost_at.elapsed());
             if left.is_zero() {
@@ -1100,23 +1069,25 @@ impl Supervisor {
         }
     }
 
-    fn try_reconnect(&mut self) -> Result<(), Attempt> {
-        let link = net::join(&self.target).map_err(|err| match err {
-            JoinError::Refused => Attempt::Refused,
-            JoinError::Unreachable(_) | JoinError::Incompatible => Attempt::Failed,
-        })?;
+    /// A host that no longer accepts this peer cannot be told from one that
+    /// is away: neither answers. So both are tried again until giving up.
+    fn try_reconnect(&mut self, patience: Duration) -> bool {
+        let Ok(link) = net::join(&self.target, patience, self.limits) else {
+            return false;
+        };
         // The host takes the new code from now on, and the old one only until
         // the first request arrives.
         self.target.code = link.hello.comeback;
-        let transport = transport(link).map_err(|_| Attempt::Failed)?;
 
-        self.client.reconnect(transport).map_err(|err| {
-            eprintln!(
-                "lofuse: reconnecting {}: {err}",
-                self.mounted.point.display()
-            );
-            Attempt::Failed
-        })
+        self.client
+            .reconnect(transport(link))
+            .inspect_err(|err| {
+                eprintln!(
+                    "lofuse: reconnecting {}: {err}",
+                    self.mounted.point.display()
+                );
+            })
+            .is_ok()
     }
 }
 

@@ -1,21 +1,21 @@
 use std::{
     io,
-    net::{SocketAddr, TcpStream, ToSocketAddrs as _},
+    net::{SocketAddr, ToSocketAddrs as _},
     time::Duration,
 };
 
 use crate::{
+    channel,
+    channel::{Channel, ConnectError},
     code::{CODE_LEN, Code, Target},
-    secure,
-    secure::{Keys, SecureError},
-    sys,
+    reliable::Limits,
 };
 
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a peer resends its first message before it gives up.
+pub const JOIN_PATIENCE: Duration = Duration::from_secs(10);
 /// Changes whenever a peer and a host of the old and new version could not
 /// work together.
-const HELLO_VERSION: u8 = 2;
+const HELLO_VERSION: u8 = 3;
 const READ_ONLY_FLAG: u8 = 1;
 
 /// What the host tells a peer once the handshake has authenticated it.
@@ -28,8 +28,7 @@ pub struct Hello {
 }
 
 pub struct Link {
-    pub stream: TcpStream,
-    pub keys: Keys,
+    pub channel: Channel,
     pub hello: Hello,
 }
 
@@ -37,22 +36,24 @@ pub struct Link {
 pub enum JoinError {
     #[error("cannot reach the host: {0}")]
     Unreachable(#[source] io::Error),
-    #[error("the host did not accept the code: it may be wrong, used, expired or revoked")]
-    Refused,
+    #[error(
+        "the host did not answer: the code may be wrong, used, expired or revoked, or the host \
+         cannot be reached"
+    )]
+    NoAnswer,
     #[error("the host runs an incompatible lofuse")]
     Incompatible,
 }
 
-impl From<SecureError> for JoinError {
-    fn from(err: SecureError) -> Self {
+impl From<ConnectError> for JoinError {
+    fn from(err: ConnectError) -> Self {
         match err {
-            // A host that does not accept the code closes the connection
-            // without a word.
-            SecureError::Io(err) if err.kind() == io::ErrorKind::UnexpectedEof => Self::Refused,
-            SecureError::Io(err) => Self::Unreachable(err),
+            ConnectError::Unreachable(err) => Self::Unreachable(err),
+            // A host that does not accept the code stays silent.
+            ConnectError::NoAnswer => Self::NoAnswer,
             // Only a host that accepted the code answers, so an answer that
             // does not decrypt speaks another protocol.
-            SecureError::Noise(_) => Self::Incompatible,
+            ConnectError::Noise(_) => Self::Incompatible,
         }
     }
 }
@@ -85,63 +86,33 @@ impl Hello {
     }
 }
 
-pub fn tune(stream: &TcpStream) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-
-    sys::keepalive(stream)
-}
-
-fn connect(target: &Target) -> io::Result<TcpStream> {
-    let mut last_err = io::Error::from(io::ErrorKind::AddrNotAvailable);
-    let addrs = (target.host.as_str(), target.port).to_socket_addrs()?;
-    for addr in addrs.filter(SocketAddr::is_ipv4) {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = err,
-        }
-    }
-
-    Err(last_err)
-}
-
-fn limit_waits(stream: &TcpStream, limit: Option<Duration>) -> io::Result<()> {
-    stream.set_read_timeout(limit)?;
-
-    stream.set_write_timeout(limit)
-}
-
-fn open(target: &Target) -> io::Result<TcpStream> {
-    let stream = connect(target)?;
-    tune(&stream)?;
-    limit_waits(&stream, Some(HANDSHAKE_TIMEOUT))?;
-
-    Ok(stream)
+fn resolve(target: &Target) -> io::Result<SocketAddr> {
+    (target.host.as_str(), target.port)
+        .to_socket_addrs()?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
 }
 
 /// Joins a share. The code is used up if the host accepts it.
-pub fn join(target: &Target) -> Result<Link, JoinError> {
-    let mut stream = open(target).map_err(JoinError::Unreachable)?;
-    let (keys, hello) = secure::initiate(&mut stream, &target.code)?;
+pub fn join(target: &Target, patience: Duration, limits: Limits) -> Result<Link, JoinError> {
+    let addr = resolve(target).map_err(JoinError::Unreachable)?;
+    let (channel, hello) = channel::connect(addr, &target.code, patience, limits)?;
     let hello = Hello::decode(&hello).ok_or(JoinError::Incompatible)?;
-    limit_waits(&stream, None).map_err(JoinError::Unreachable)?;
 
-    Ok(Link {
-        stream,
-        keys,
-        hello,
-    })
+    Ok(Link { channel, hello })
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{Read as _, Write as _},
-        net::{Ipv4Addr, TcpListener},
+        net::{Ipv4Addr, UdpSocket},
         thread,
     };
 
     use super::*;
-    use crate::code;
+    use crate::{code, packet};
+
+    const PATIENCE: Duration = Duration::from_millis(500);
 
     fn hello() -> Hello {
         Hello {
@@ -151,25 +122,36 @@ mod tests {
         }
     }
 
-    /// A host on a local port that reads the first message, then answers
-    /// with `reply` or closes the connection if there is none.
-    fn host(reply: Option<Vec<u8>>) -> Target {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .read_exact(&mut [0u8; 2 + secure::FIRST_MESSAGE_LEN])
-                .unwrap();
-            if let Some(reply) = reply {
-                stream.write_all(&reply).unwrap();
-            }
-        });
-
+    fn target(port: u16) -> Target {
         Target {
             host: "localhost".into(),
             port,
             code: code::generate(),
+        }
+    }
+
+    /// A host on a local port that answers first messages with `message`
+    /// if there is one, until it hears nothing for a while.
+    fn host(message: Option<Vec<u8>>) -> Target {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(PATIENCE * 2)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        thread::spawn(move || answer_first_messages(&socket, message.as_deref()));
+
+        target(port)
+    }
+
+    fn answer_first_messages(socket: &UdpSocket, message: Option<&[u8]>) {
+        let mut buffer = [0; packet::MAX_DATAGRAM];
+        while let Ok((_, from)) = socket.recv_from(&mut buffer) {
+            let Some(packet::Datagram::Initiation { sender, .. }) = packet::parse(&buffer) else {
+                panic!("the first datagram is not a first message");
+            };
+            if let Some(message) = message {
+                socket
+                    .send_to(&packet::answer(sender, 1, message), from)
+                    .unwrap();
+            }
         }
     }
 
@@ -195,28 +177,27 @@ mod tests {
 
     #[test]
     fn a_closed_port_is_unreachable() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let target = Target {
-            host: "127.0.0.1".into(),
-            port,
-            code: code::generate(),
-        };
-        assert!(matches!(join(&target), Err(JoinError::Unreachable(_))));
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        assert!(matches!(
+            join(&target(port), PATIENCE, Limits::default()),
+            Err(JoinError::Unreachable(_))
+        ));
     }
 
     #[test]
-    fn a_host_that_hangs_up_refuses() {
-        assert!(matches!(join(&host(None)), Err(JoinError::Refused)));
+    fn a_silent_host_gives_no_answer() {
+        assert!(matches!(
+            join(&host(None), PATIENCE, Limits::default()),
+            Err(JoinError::NoAnswer)
+        ));
     }
 
     #[test]
     fn an_answer_that_does_not_decrypt_is_incompatible() {
-        let mut reply = vec![0, 48];
-        reply.extend_from_slice(&[7; 48]);
         assert!(matches!(
-            join(&host(Some(reply))),
+            join(&host(Some(vec![7; 48])), PATIENCE, Limits::default()),
             Err(JoinError::Incompatible)
         ));
     }
